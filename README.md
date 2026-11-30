@@ -28,136 +28,56 @@ Compare the performance of the CUDA-based Bubble Sort and Merge Sort with a CPU-
 Discuss the differences in execution time and explain the limitations of Bubble Sort and Merge Sort when parallelized on the GPU.
 ## PROGRAM:
 ```
-%%writefile sorting.cu
 
+%%writefile sorting.cu
 #include <stdio.h>
 #include <stdlib.h>
-#include <cuda_runtime.h>
+#include <cuda.h>
 #include <chrono>
 
 // Kernel for Bubble Sort
-__global__ void bubbleSortKernel(int *d_arr, int n) {
-
+__global__ void bubbleSortKernel(int *d_arr, int n, int phase) {
     int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    int i = 2 * idx + phase;
 
-    // Each thread handles one comparison
-    for (int i = 0; i < n - 1; i++) {
-
-        int j = idx;
-
-        if (j < n - i - 1) {
-
-            if (d_arr[j] > d_arr[j + 1]) {
-
-                // Swap
-                int temp = d_arr[j];
-                d_arr[j] = d_arr[j + 1];
-                d_arr[j + 1] = temp;
-            }
+    if (i + 1 < n) {
+        if (d_arr[i] > d_arr[i + 1]) {
+            int temp = d_arr[i];
+            d_arr[i] = d_arr[i + 1];
+            d_arr[i + 1] = temp;
         }
-
-        __syncthreads();
     }
-}
-
-// Device function for merging arrays
-__device__ void merge(int *arr,
-                      int left,
-                      int mid,
-                      int right) {
-
-    int i, j, k;
-
-    int n1 = mid - left + 1;
-    int n2 = right - mid;
-
-    int *L = new int[n1];
-    int *R = new int[n2];
-
-    // Copy data
-    for (i = 0; i < n1; i++)
-        L[i] = arr[left + i];
-
-    for (j = 0; j < n2; j++)
-        R[j] = arr[mid + 1 + j];
-
-    i = 0;
-    j = 0;
-    k = left;
-
-    // Merge arrays
-    while (i < n1 && j < n2) {
-
-        if (L[i] <= R[j]) {
-            arr[k] = L[i];
-            i++;
-        }
-        else {
-            arr[k] = R[j];
-            j++;
-        }
-
-        k++;
-    }
-
-    // Copy remaining elements
-    while (i < n1) {
-        arr[k] = L[i];
-        i++;
-        k++;
-    }
-
-    while (j < n2) {
-        arr[k] = R[j];
-        j++;
-        k++;
-    }
-
-    delete[] L;
-    delete[] R;
 }
 
 // Kernel for Merge Sort
-__global__ void mergeSortKernel(int *d_arr,
-                                int *d_temp,
-                                int n) {
+__global__ void mergeSortKernel(int *d_arr, int *d_temp, int n, int size) {
+    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    int left = idx * 2 * size;
 
-    for (int size = 1; size < n; size *= 2) {
+    if (left >= n) return;
 
-        int left = 0;
+    int mid = (left + size < n) ? left + size : n;
+    int right = (left + 2 * size < n) ? left + 2 * size : n;
 
-        while (left + size < n) {
+    int i = left, j = mid, k = left;
 
-            int mid = left + size - 1;
-
-            int right =
-                min(left + 2 * size - 1,
-                    n - 1);
-
-            merge(d_arr, left, mid, right);
-
-            left += 2 * size;
-        }
-
-        // Copy merged result
-        for (int i = 0; i < n; i++) {
-            d_temp[i] = d_arr[i];
-        }
-
-        for (int i = 0; i < n; i++) {
-            d_arr[i] = d_temp[i];
-        }
+    while (i < mid && j < right) {
+        if (d_arr[i] <= d_arr[j])
+            d_temp[k++] = d_arr[i++];
+        else
+            d_temp[k++] = d_arr[j++];
     }
+
+    while (i < mid)
+        d_temp[k++] = d_arr[i++];
+
+    while (j < right)
+        d_temp[k++] = d_arr[j++];
 }
 
-// Host Merge Function
-void mergeHost(int *arr,
-               int left,
-               int mid,
-               int right) {
-
+// Host function for merging arrays
+void mergeHost(int *arr, int left, int mid, int right) {
     int i, j, k;
-
     int n1 = mid - left + 1;
     int n2 = right - mid;
 
@@ -175,56 +95,39 @@ void mergeHost(int *arr,
     k = left;
 
     while (i < n1 && j < n2) {
-
-        if (L[i] <= R[j]) {
-            arr[k] = L[i];
-            i++;
-        }
-        else {
-            arr[k] = R[j];
-            j++;
-        }
-
-        k++;
+        if (L[i] <= R[j])
+            arr[k++] = L[i++];
+        else
+            arr[k++] = R[j++];
     }
 
-    while (i < n1) {
-        arr[k] = L[i];
-        i++;
-        k++;
-    }
+    while (i < n1)
+        arr[k++] = L[i++];
 
-    while (j < n2) {
-        arr[k] = R[j];
-        j++;
-        k++;
-    }
+    while (j < n2)
+        arr[k++] = R[j++];
 
     free(L);
     free(R);
 }
 
-// Bubble Sort GPU
+// Bubble Sort on GPU
 void bubbleSort(int *arr, int n) {
-
     int *d_arr;
-
-    cudaMalloc((void**)&d_arr,
-               n * sizeof(int));
-
-    cudaMemcpy(d_arr,
-               arr,
-               n * sizeof(int),
-               cudaMemcpyHostToDevice);
+    cudaMalloc((void**)&d_arr, n * sizeof(int));
+    cudaMemcpy(d_arr, arr, n * sizeof(int), cudaMemcpyHostToDevice);
 
     cudaEvent_t start, stop;
-
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
-
     cudaEventRecord(start);
 
-    bubbleSortKernel<<<1, n>>>(d_arr, n);
+    int threads = 256;
+    int blocks = (((n + 1) / 2) + threads - 1) / threads;
+
+    for (int i = 0; i < n; i++) {
+        bubbleSortKernel<<<blocks, threads>>>(d_arr, n, i % 2);
+    }
 
     cudaDeviceSynchronize();
 
@@ -232,48 +135,42 @@ void bubbleSort(int *arr, int n) {
     cudaEventSynchronize(stop);
 
     float milliseconds = 0;
+    cudaEventElapsedTime(&milliseconds, start, stop);
 
-    cudaEventElapsedTime(&milliseconds,
-                         start,
-                         stop);
-
-    cudaMemcpy(arr,
-               d_arr,
-               n * sizeof(int),
-               cudaMemcpyDeviceToHost);
-
+    cudaMemcpy(arr, d_arr, n * sizeof(int), cudaMemcpyDeviceToHost);
     cudaFree(d_arr);
 
-    printf("Bubble Sort (GPU) took %f milliseconds\n",
-           milliseconds);
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+
+    printf("Bubble Sort (GPU) took %f milliseconds\n", milliseconds);
 }
 
-// Merge Sort GPU
+// Merge Sort on GPU
 void mergeSort(int *arr, int n) {
-
     int *d_arr, *d_temp;
+    cudaMalloc((void**)&d_arr, n * sizeof(int));
+    cudaMalloc((void**)&d_temp, n * sizeof(int));
 
-    cudaMalloc((void**)&d_arr,
-               n * sizeof(int));
-
-    cudaMalloc((void**)&d_temp,
-               n * sizeof(int));
-
-    cudaMemcpy(d_arr,
-               arr,
-               n * sizeof(int),
-               cudaMemcpyHostToDevice);
+    cudaMemcpy(d_arr, arr, n * sizeof(int), cudaMemcpyHostToDevice);
 
     cudaEvent_t start, stop;
-
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
-
     cudaEventRecord(start);
 
-    mergeSortKernel<<<1,1>>>(d_arr,
-                             d_temp,
-                             n);
+    int threads = 256;
+
+    for (int size = 1; size < n; size *= 2) {
+        int count = (n + 2 * size - 1) / (2 * size);
+        int blocks = (count + threads - 1) / threads;
+
+        mergeSortKernel<<<blocks, threads>>>(d_arr, d_temp, n, size);
+
+        int *temp = d_arr;
+        d_arr = d_temp;
+        d_temp = temp;
+    }
 
     cudaDeviceSynchronize();
 
@@ -281,35 +178,26 @@ void mergeSort(int *arr, int n) {
     cudaEventSynchronize(stop);
 
     float milliseconds = 0;
+    cudaEventElapsedTime(&milliseconds, start, stop);
 
-    cudaEventElapsedTime(&milliseconds,
-                         start,
-                         stop);
-
-    cudaMemcpy(arr,
-               d_arr,
-               n * sizeof(int),
-               cudaMemcpyDeviceToHost);
+    cudaMemcpy(arr, d_arr, n * sizeof(int), cudaMemcpyDeviceToHost);
 
     cudaFree(d_arr);
     cudaFree(d_temp);
 
-    printf("Merge Sort (GPU) took %f milliseconds\n",
-           milliseconds);
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+
+    printf("Merge Sort (GPU) took %f milliseconds\n", milliseconds);
 }
 
-// Bubble Sort CPU
+// Bubble Sort on CPU
 void bubbleSortCPU(int *arr, int n) {
-
-    auto start =
-        std::chrono::high_resolution_clock::now();
+    auto start = std::chrono::high_resolution_clock::now();
 
     for (int i = 0; i < n - 1; i++) {
-
         for (int j = 0; j < n - i - 1; j++) {
-
             if (arr[j] > arr[j + 1]) {
-
                 int temp = arr[j];
                 arr[j] = arr[j + 1];
                 arr[j + 1] = temp;
@@ -317,129 +205,126 @@ void bubbleSortCPU(int *arr, int n) {
         }
     }
 
-    auto end =
-        std::chrono::high_resolution_clock::now();
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> duration = end - start;
 
-    std::chrono::duration<double,
-                          std::milli> duration =
-        end - start;
-
-    printf("Bubble Sort (CPU) took %f milliseconds\n",
-           duration.count());
+    printf("Bubble Sort (CPU) took %f milliseconds\n", duration.count());
 }
 
-// Merge Sort CPU
+// Merge Sort on CPU
 void mergeSortCPU(int *arr, int n) {
+    auto start = std::chrono::high_resolution_clock::now();
 
-    auto start =
-        std::chrono::high_resolution_clock::now();
+    int *temp = (int*)malloc(n * sizeof(int));
 
     for (int size = 1; size < n; size *= 2) {
+        for (int left = 0; left < n; left += 2 * size) {
+            int mid = (left + size < n) ? left + size : n;
+            int right = (left + 2 * size < n) ? left + 2 * size : n;
 
-        int left = 0;
+            if (mid < right) {
+                int i = left, j = mid, k = left;
 
-        while (left + size < n) {
+                while (i < mid && j < right) {
+                    if (arr[i] <= arr[j])
+                        temp[k++] = arr[i++];
+                    else
+                        temp[k++] = arr[j++];
+                }
 
-            int mid = left + size - 1;
+                while (i < mid)
+                    temp[k++] = arr[i++];
 
-            int right =
-                min(left + 2 * size - 1,
-                    n - 1);
+                while (j < right)
+                    temp[k++] = arr[j++];
 
-            mergeHost(arr,
-                      left,
-                      mid,
-                      right);
-
-            left += 2 * size;
+                for (int x = left; x < right; x++)
+                    arr[x] = temp[x];
+            }
         }
     }
 
-    auto end =
-        std::chrono::high_resolution_clock::now();
+    free(temp);
 
-    std::chrono::duration<double,
-                          std::milli> duration =
-        end - start;
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> duration = end - start;
 
-    printf("Merge Sort (CPU) took %f milliseconds\n",
-           duration.count());
+    printf("Merge Sort (CPU) took %f milliseconds\n", duration.count());
 }
 
-// Print Array
+// Print array
 void printArray(int *arr, int n) {
-
     for (int i = 0; i < n; i++)
         printf("%d ", arr[i]);
 
     printf("\n");
 }
 
-// Main Function
+// Main function
 int main() {
+    int n = 10000;
+    int *arr = (int*)malloc(n * sizeof(int));
 
-    int n = 100;
-
-    int *arr =
-        (int*)malloc(n * sizeof(int));
-
-    // Generate Random Array
+    // Generating random array
     for (int i = 0; i < n; i++) {
         arr[i] = rand() % 1000;
     }
 
-    printf("Original Array:\n");
+    printf("Original array: \n");
     printArray(arr, n);
 
-    // CPU Bubble Sort
+    // Bubble Sort CPU
     bubbleSortCPU(arr, n);
 
-    printf("Sorted Array using Bubble Sort CPU:\n");
+    printf("Sorted array using Bubble Sort (CPU): \n");
     printArray(arr, n);
 
-    // Generate Random Array Again
+    // Generating random array again for GPU
     for (int i = 0; i < n; i++) {
         arr[i] = rand() % 1000;
     }
 
-    // GPU Bubble Sort
+    // Bubble Sort GPU
     bubbleSort(arr, n);
 
-    printf("Sorted Array using Bubble Sort GPU:\n");
+    printf("Sorted array using Bubble Sort (GPU): \n");
     printArray(arr, n);
 
-    // Generate Random Array Again
+    // Generating random array again for Merge Sort
     for (int i = 0; i < n; i++) {
         arr[i] = rand() % 1000;
     }
 
-    // CPU Merge Sort
+    printf("Original array: \n");
+    printArray(arr, n);
+
+    // Merge Sort CPU
     mergeSortCPU(arr, n);
 
-    printf("Sorted Array using Merge Sort CPU:\n");
+    printf("Sorted array using Merge Sort (CPU): \n");
     printArray(arr, n);
 
-    // Generate Random Array Again
+    // Generating random array again for GPU
     for (int i = 0; i < n; i++) {
         arr[i] = rand() % 1000;
     }
 
-    // GPU Merge Sort
+    // Merge Sort GPU
     mergeSort(arr, n);
 
-    printf("Sorted Array using Merge Sort GPU:\n");
+    printf("Sorted array using Merge Sort (GPU): \n");
     printArray(arr, n);
 
     free(arr);
-
     return 0;
 }
+
 ```
 
 ## OUTPUT:
+<img width="1732" height="425" alt="716856988-32d69135-6a64-4ace-8392-cb6232ee4a51" src="https://github.com/user-attachments/assets/3f268488-da5f-41a7-95a1-23e01714001e" />
 
-<img width="1064" height="339" alt="image" src="https://github.com/user-attachments/assets/44e89b53-f236-494e-8f87-ff7da3fd2fbe" />
 
 
 ## RESULT:
-Thus, the program has been executed using CUDA to compare CPU and GPU implementations of Bubble Sort and Merge Sort. It is observed that CPU Bubble Sort took 0.029543 ms, GPU Bubble Sort took 162.653284 ms, CPU Merge Sort took 0.019806 ms, and GPU Merge Sort took 4.793536 ms. Hence, for this dataset, the CPU implementation performed faster than the GPU implementation.
+Thus, the program has been executed using CUDA to implement bubble and merge sort, and it shows the time of bubble sort CPU is took 266.073615 milliseconds and by GPU it took 27.924929 milliseconds and for merge sort it shows the time it took by CPU is 1.569596 milliseconds and for GPU it took 4.038688 milliseconds.
